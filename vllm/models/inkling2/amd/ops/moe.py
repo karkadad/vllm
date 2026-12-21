@@ -9,6 +9,7 @@ import math
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 
 from .linear import _k_group_tile, k_group_partials
@@ -28,14 +29,22 @@ def _sum8(x):
 
 
 @triton.jit
-def _selection_keys(logits, bias, experts, E: tl.constexpr):
-    """Sort keys of the experts `experts` (padding: 0): order-preserving
-    bits of sigmoid(logit) + bias in the high word and the reversed expert
-    index in the low bits, so ties prefer the lower expert index."""
+def _selection_bits(logits, bias, experts, E: tl.constexpr):
+    """Order-preserving bits of sigmoid(logit) + bias of the experts
+    `experts` (padding: 0)."""
     sigmoid = tl.div_rn(1.0, 1.0 + tldevice.exp(-logits))
     selection = sigmoid + bias
     bits = selection.to(tl.uint32, bitcast=True)
     bits = bits ^ tl.where((bits & 0x80000000) != 0, 0xFFFFFFFF, 0x80000000)
+    return tl.where(experts < E, bits, 0)
+
+
+@triton.jit
+def _selection_keys(logits, bias, experts, E: tl.constexpr):
+    """Sort keys of the experts `experts` (padding: 0): `_selection_bits` in
+    the high word and the reversed expert index in the low bits, so ties
+    prefer the lower expert index."""
+    bits = _selection_bits(logits, bias, experts, E)
     keys = (bits.to(tl.uint64) << 16) | (E - experts).to(tl.uint64)
     return tl.where(experts < E, keys, 0)
 
@@ -105,6 +114,43 @@ def _top_keys(
 
 
 @triton.jit
+def _top_experts(
+    Partials,
+    bias,
+    tokens,
+    T,
+    E: tl.constexpr,
+    E_POW2: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TOPK: tl.constexpr,
+    SORT: tl.constexpr,
+):
+    """Top-k ids and logits [R, TOPK] of tokens `tokens` [R] from the K-group
+    logit partials `[GROUPS, T, E]` and the `_load_bias` `bias`, by
+    `tl.topk` (`SORT`) or k max passes."""
+    rows = tokens[:, None]
+    offs = tl.arange(0, E_POW2)[None, :]
+    if SORT:
+        logits, keys, top = _top_keys(
+            Partials, bias, tokens, T, E, E_POW2, GROUPS, TOPK
+        )
+        return E - (top & 0xFFFF).to(tl.int32), _key_values(logits, keys, top)
+    logits = _group_sum(Partials, rows, offs, offs < E, T, E, GROUPS)
+    bits = _selection_bits(logits, bias, offs, E)
+    # Fewer instructions than the bitonic top-k: better for large batches,
+    # and 32-bit (the same order as the 64-bit `_selection_keys`).
+    slots = tl.arange(0, TOPK)[None, :]
+    ids = tl.zeros((tokens.shape[0], TOPK), tl.int32)
+    for k in tl.static_range(TOPK):
+        best = tl.max(bits, 1)[:, None]
+        expert = tl.min(tl.where(bits == best, offs, E_POW2), 1)[:, None]
+        ids = tl.where(slots == k, expert, ids)
+        bits = tl.where(offs == expert, 0, bits)
+    # The selected logits, summed again in the same order.
+    return ids, _group_sum(Partials, rows, ids, ids >= 0, T, E, GROUPS)
+
+
+@triton.jit
 def _select_experts(
     Partials,
     bias,
@@ -117,29 +163,10 @@ def _select_experts(
     TOPK: tl.constexpr,
     SORT: tl.constexpr,
 ):
-    """Top-k ids and routing weights [R, TOPK] of tokens `tokens` [R] from
-    the K-group logit partials `[GROUPS, T, E]` and the `_load_bias`
-    `bias`, by `tl.topk` (`SORT`) or k max passes."""
-    rows = tokens[:, None]
-    offs = tl.arange(0, E_POW2)[None, :]
-    if SORT:
-        logits, keys, top = _top_keys(
-            Partials, bias, tokens, T, E, E_POW2, GROUPS, TOPK
-        )
-        ids = E - (top & 0xFFFF).to(tl.int32)
-        selected = _key_values(logits, keys, top)
-    else:
-        logits = _group_sum(Partials, rows, offs, offs < E, T, E, GROUPS)
-        keys = _selection_keys(logits, bias, offs, E)
-        # Fewer instructions than the bitonic top-k: better for large batches.
-        slots = tl.arange(0, TOPK)[None, :]
-        ids = tl.zeros((tokens.shape[0], TOPK), tl.int32)
-        for k in tl.static_range(TOPK):
-            best = tl.max(keys, 1)[:, None]
-            ids = tl.where(slots == k, E - (best & 0xFFFF).to(tl.int32), ids)
-            keys = tl.where(keys == best, 0, keys)
-        # The selected logits, summed again in the same order.
-        selected = _group_sum(Partials, rows, ids, ids >= 0, T, E, GROUPS)
+    """`_top_experts` ids and their routing weights [R, TOPK]."""
+    ids, selected = _top_experts(
+        Partials, bias, tokens, T, E, E_POW2, GROUPS, TOPK, SORT
+    )
     return ids, _routing_weights(_log_sigmoid(selected), route_scale, TOPK)
 
 
@@ -415,6 +442,7 @@ def _fused_route_kernel(
     E_POW2: tl.constexpr,
     GROUPS: tl.constexpr,
     TOPK: tl.constexpr,
+    SORT: tl.constexpr,
     NUM_LOCAL: tl.constexpr,
     LOCAL_POW2: tl.constexpr,
     TILE: tl.constexpr,
@@ -463,10 +491,9 @@ def _fused_route_kernel(
         if QUANTIZE:
             quantized = _quantize_x(X, token.to(tl.int64), H, HEAD, TAIL)
         _spin_until(Counters + _ROUTERS_DONE, ROUTERS)
-        logits, keys, top = _top_keys(
-            Partials, bias, tokens, T, E, E_POW2, GROUPS, TOPK
+        ids, selected = _top_experts(
+            Partials, bias, tokens, T, E, E_POW2, GROUPS, TOPK, SORT
         )
-        ids = E - (top & 0xFFFF).to(tl.int32)
         local = tl.reshape(_local_experts(ids, lo, hi, padding), (TOPK,))
         experts = tl.arange(0, LOCAL_POW2)
         if T > 1:
@@ -474,9 +501,7 @@ def _fused_route_kernel(
             tl.debug_barrier()
             tl.atomic_add(Counters + _TOKENS_DONE, 1, sem="release")
         # The routing weights, while the other tokens are marked.
-        weights = _routing_weights(
-            _log_sigmoid(_key_values(logits, keys, top)), route_scale, TOPK
-        )
+        weights = _routing_weights(_log_sigmoid(selected), route_scale, TOPK)
         if T > 1:
             _spin_until(Counters + _TOKENS_DONE, T)
             masks = tl.load(
@@ -659,6 +684,8 @@ def route(
     head = 1 << (hidden.bit_length() - 1)
     tail = hidden - head
     assert tail & (tail - 1) == 0 and (tail == 0 or tail >= 32)
+    # The bitonic top-k sorts 64-bit keys: emulated on XPU.
+    sort = tokens <= 128 and not current_platform.is_xpu()
     if tokens <= FUSED_ROUTING_MAX_TOKENS:
         assert plan.tile >= tokens
         groups = triton.cdiv(hidden, 1024)
@@ -690,6 +717,7 @@ def route(
             BM=16,
             BN=block_n,
             TOPK=topk,
+            SORT=sort,
             NUM_LOCAL=num_local,
             LOCAL_POW2=triton.next_power_of_2(num_local),
             TILE=plan.tile,
@@ -723,7 +751,7 @@ def route(
         E_POW2=triton.next_power_of_2(experts),
         GROUPS=partials.shape[0],
         TOPK=topk,
-        SORT=tokens <= 128,
+        SORT=sort,
         NUM_LOCAL=num_local,
         LOCAL_POW2=local_pow2,
         TILE=plan.tile,
