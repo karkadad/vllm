@@ -138,6 +138,12 @@ def _bf16_activations(quant_format: QuantFormat, prefix: str = "") -> bool:
                 "quantization_config.targets for mixed NVFP4/MXFP8 checkpoints)."
             )
 
+    from vllm.platforms import current_platform
+
+    if current_platform.is_xpu():
+        # PVC has no FP8/FP4 matrix engines: W8A16/W4A16, as on RDNA4.
+        return True
+
     from vllm.platforms.rocm import on_mi3xx
 
     return quant_format == "nvfp4" or not on_mi3xx()

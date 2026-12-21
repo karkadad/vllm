@@ -14,7 +14,6 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm.platforms.rocm import on_gfx950
 from vllm.triton_utils import tl, triton
 
 from .mxfp8 import _scale_offsets
@@ -61,6 +60,16 @@ def expert_plan(
 def _max_ctas(rows: int, num_experts: int, tile: int) -> int:
     # Tiles if the local rows fill as many experts as possible, then pile up.
     return min(num_experts, rows) + (rows - min(num_experts, rows)) // tile
+
+
+def _on_gfx950() -> bool:
+    from vllm.platforms import current_platform
+
+    if not current_platform.is_rocm():
+        return False
+    from vllm.platforms.rocm import on_gfx950
+
+    return on_gfx950()
 
 
 @triton.jit(do_not_specialize=["max_ctas"])
@@ -158,6 +167,6 @@ def bmm(
         # Two stages of the 128 x 128 x 256 block need 66,560 B of LDS: gfx950
         # has 160 KB, gfx942 64 KB. gfx942's smaller blocks fit two stages,
         # but they slowed decode by 4-13% from 16 requests up on MI300X.
-        num_stages=2 if on_gfx950() else 1,
+        num_stages=2 if _on_gfx950() else 1,
     )
     return out
