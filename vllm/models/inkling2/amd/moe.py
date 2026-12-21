@@ -33,8 +33,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 
-from .ops import nvfp4_bmm, triton_bmm
+from .ops import nvfp4_bmm, triton_bmm, xpu_grouped_gemm
 from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.nvfp4 import nvfp4_quantize
@@ -138,8 +139,6 @@ def _bf16_activations(quant_format: QuantFormat, prefix: str = "") -> bool:
                 "quantization_config.targets for mixed NVFP4/MXFP8 checkpoints)."
             )
 
-    from vllm.platforms import current_platform
-
     if current_platform.is_xpu():
         # PVC has no FP8/FP4 matrix engines: W8A16/W4A16, as on RDNA4.
         return True
@@ -178,6 +177,7 @@ class Inkling2Experts(nn.Module):
         super().__init__()
         self.nvfp4 = quant_format == "nvfp4"
         self.bf16_activations = _bf16_activations(quant_format, prefix)
+        self.xpu_grouped = self.bf16_activations and current_platform.is_xpu()
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0
@@ -236,8 +236,12 @@ class Inkling2Experts(nn.Module):
         )
         param.data.copy_(loaded)
 
+    def _grouped(self, tokens: int) -> bool:
+        return self.xpu_grouped and tokens >= xpu_grouped_gemm.XPU_GROUPED_MIN_TOKENS
+
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
-        return triton_bmm.expert_plan(tokens, self.topk, self.num_experts)
+        tile = xpu_grouped_gemm.XPU_GROUPED_TILE if self._grouped(tokens) else None
+        return triton_bmm.expert_plan(tokens, self.topk, self.num_experts, tile)
 
     def process_weights_after_loading(self) -> None:
         if self.nvfp4 and self.bf16_activations:
@@ -253,7 +257,18 @@ class Inkling2Experts(nn.Module):
             getattr(self, f"{name}_weight_outer_scale_denominator"),
         )
 
-    def _gemm(self, quantized, name: str, tiles, plan, tokens: int) -> torch.Tensor:
+    def _gemm(
+        self, quantized, name: str, tiles, plan, tokens: int, grouped_rows=None
+    ) -> torch.Tensor:
+        if grouped_rows is not None:
+            return xpu_grouped_gemm.grouped_gemm(
+                *quantized,
+                getattr(self, f"{name}_weight"),
+                getattr(self, f"{name}_weight_scale"),
+                getattr(self, f"{name}_expert_scale", None),
+                grouped_rows,
+                plan,
+            )
         if self.bf16_activations:
             act, row_index = quantized
             # A token's experts are distinct: no expert has more rows.
@@ -309,7 +324,12 @@ class Inkling2Experts(nn.Module):
                 src2dst, amax, tiles, *self.scales("w13"), self.topk, plan
             )
             quantized = (values, block_scales, row_scale, row_index)
-        gate_up = self._gemm(quantized, "w13", tiles, plan, x.shape[0])
+        grouped_rows = None
+        if self._grouped(x.shape[0]):
+            grouped_rows = xpu_grouped_gemm.rows_per_expert(
+                tiles, plan, self.num_experts
+            )
+        gate_up = self._gemm(quantized, "w13", tiles, plan, x.shape[0], grouped_rows)
         weight_amax, weight_denominator = (
             self.scales("w2") if self.nvfp4 else (None, None)
         )
@@ -333,7 +353,7 @@ class Inkling2Experts(nn.Module):
             down_in = (values, block_scales, row_scale, None)
         else:
             down_in = activated[:2]
-        down = self._gemm(down_in, "w2", tiles, plan, x.shape[0])
+        down = self._gemm(down_in, "w2", tiles, plan, x.shape[0], grouped_rows)
         # Each rank's fp32 combine is rounded once to bf16 before the all-reduce.
         out = combine(down, src2dst, self.topk, x.dtype)
         return out if self.ep_size == 1 else tensor_model_parallel_all_reduce(out)
