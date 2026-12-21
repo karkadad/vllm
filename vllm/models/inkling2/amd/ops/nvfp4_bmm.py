@@ -102,7 +102,7 @@ def _a16_gemm_kernel(
     if GATHER:
         src = tl.load(RowIndex + rows, valid, other=0).to(tl.int64)
     cols = tl.program_id(2) * BN + tl.arange(0, BN)
-    col_mask = cols < N
+    col_mask = tl.full((BN,), True, tl.int1) if N % BN == 0 else cols < N
     w_rows = expert * N + cols.to(tl.int64)
     acc = tl.zeros((BM, BN), tl.float32)
     for k in range(K // BK):

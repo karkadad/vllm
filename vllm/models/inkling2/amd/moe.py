@@ -35,7 +35,7 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.platforms import current_platform
 
-from .ops import nvfp4_bmm, triton_bmm, xpu_grouped_gemm
+from .ops import nvfp4_bmm, triton_bmm, xpu_moe
 from .ops.activation import swiglu_quantize
 from .ops.moe import NUM_COUNTERS, combine, route
 from .ops.nvfp4 import nvfp4_quantize
@@ -177,7 +177,7 @@ class Inkling2Experts(nn.Module):
         super().__init__()
         self.nvfp4 = quant_format == "nvfp4"
         self.bf16_activations = _bf16_activations(quant_format, prefix)
-        self.xpu_grouped = self.bf16_activations and current_platform.is_xpu()
+        self.xpu = self.bf16_activations and current_platform.is_xpu()
         self.ep_rank = get_tensor_model_parallel_rank()
         self.ep_size = get_tensor_model_parallel_world_size()
         assert config.n_routed_experts % self.ep_size == 0
@@ -237,10 +237,10 @@ class Inkling2Experts(nn.Module):
         param.data.copy_(loaded)
 
     def _grouped(self, tokens: int) -> bool:
-        return self.xpu_grouped and tokens >= xpu_grouped_gemm.XPU_GROUPED_MIN_TOKENS
+        return self.xpu and tokens >= xpu_moe.XPU_GROUPED_MIN_TOKENS
 
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
-        tile = xpu_grouped_gemm.XPU_GROUPED_TILE if self._grouped(tokens) else None
+        tile = xpu_moe.XPU_GROUPED_TILE if self._grouped(tokens) else None
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts, tile)
 
     def process_weights_after_loading(self) -> None:
@@ -249,6 +249,9 @@ class Inkling2Experts(nn.Module):
             for name in ("w13", "w2"):
                 amax, denominator = self.scales(name)
                 setattr(self, f"{name}_expert_scale", amax.data / denominator.data)
+                if self.xpu:
+                    scale = getattr(self, f"{name}_weight_scale")
+                    setattr(self, f"{name}_xpu_scale", scale.data.to(torch.float16))
 
     def scales(self, name: str) -> tuple[torch.Tensor, torch.Tensor]:
         """Outer scale amax and denominator of a projection's NVFP4 weights."""
@@ -260,14 +263,16 @@ class Inkling2Experts(nn.Module):
     def _gemm(
         self, quantized, name: str, tiles, plan, tokens: int, grouped_rows=None
     ) -> torch.Tensor:
-        if grouped_rows is not None:
-            return xpu_grouped_gemm.grouped_gemm(
+        if self.xpu:
+            return xpu_moe.gemm(
                 *quantized,
                 getattr(self, f"{name}_weight"),
-                getattr(self, f"{name}_weight_scale"),
+                getattr(self, f"{name}_{'xpu' if self.nvfp4 else 'weight'}_scale"),
                 getattr(self, f"{name}_expert_scale", None),
-                grouped_rows,
+                tiles,
                 plan,
+                tokens,
+                grouped_rows,
             )
         if self.bf16_activations:
             act, row_index = quantized
@@ -326,9 +331,7 @@ class Inkling2Experts(nn.Module):
             quantized = (values, block_scales, row_scale, row_index)
         grouped_rows = None
         if self._grouped(x.shape[0]):
-            grouped_rows = xpu_grouped_gemm.rows_per_expert(
-                tiles, plan, self.num_experts
-            )
+            grouped_rows = xpu_moe.rows_per_expert(tiles, plan, self.num_experts)
         gate_up = self._gemm(quantized, "w13", tiles, plan, x.shape[0], grouped_rows)
         weight_amax, weight_denominator = (
             self.scales("w2") if self.nvfp4 else (None, None)
