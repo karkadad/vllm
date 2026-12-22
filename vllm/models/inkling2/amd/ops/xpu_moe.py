@@ -71,14 +71,14 @@ def _gemv_kernel(
     N: tl.constexpr,
     K: tl.constexpr,
     TILE: tl.constexpr,
-    ROWS: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
     GATHER: tl.constexpr,
 ):
-    """NVFP4 rows of each tile, `ROWS` at a time. Weights are read as
-    `[BN, G, 8]` bytes (G scale groups of 16 values); `((c & 7) << 9) |
-    ((c & 8) << 12)` is the fp16 of e2m1 code `c` times 2^-14, exactly."""
+    """NVFP4 rows of each tile, one at a time. Weights are read as int32
+    words `[BN, G, 2]` (G scale groups of 16 values), whose nibble `j` is
+    the e2m1 code `c` of k = 8 * word + j; `((c & 7) << 9) | ((c & 8) <<
+    12)` is its fp16 times 2^-14, exactly."""
     G: tl.constexpr = BK // 16
     tile = tl.program_id(0)
     if tile >= tl.load(Tiles + 2 * max_ctas):
@@ -88,50 +88,35 @@ def _gemv_kernel(
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     w_rows = expert * N + cols.to(tl.int64)
     groups = tl.arange(0, G)
-    byte = 8 * groups[:, None] + tl.arange(0, 8)[None, :]
-    lane = tl.arange(0, ROWS)
+    word = 2 * groups[:, None] + tl.arange(0, 2)[None, :]
     expert_scale = tl.load(ExpertScale + expert) * 16384.0
-    for start in range(tile * TILE, stop, ROWS):
-        rows = start + lane
-        valid = rows < stop
-        src = rows.to(tl.int64)
-        if GATHER:
-            src = tl.load(RowIndex + rows, valid, other=0).to(tl.int64)
-        acc = tl.zeros((ROWS, BN, G), tl.float32)
+    for row in range(tile * TILE, stop):
+        src = tl.load(RowIndex + row).to(tl.int64) if GATHER else row
+        acc = tl.zeros((BN, G), tl.float32)
         for k in range(K // BK):
-            w = tl.load(
-                Weight + w_rows[:, None, None] * (K // 2) + (k * (BK // 2) + byte)
-            ).to(tl.uint16)
-            lo = ((w & 7) << 9) | ((w & 8) << 12)
-            hi = (((w >> 4) & 7) << 9) | ((w & 0x80) << 8)
-            lo = lo.to(tl.float16, bitcast=True).to(tl.float32)
-            hi = hi.to(tl.float16, bitcast=True).to(tl.float32)
+            w = tl.load(Weight + w_rows[:, None, None] * (K // 8) + k * G * 2 + word)
+            act = Act + src * K + k * BK + 8 * word
+            dot = tl.zeros((BN, G, 2), tl.float32)
+            for j in tl.static_range(8):
+                c = w >> (4 * j)
+                v = (((c & 7) << 9) | ((c & 8) << 12)).to(tl.uint16)
+                v = v.to(tl.float16, bitcast=True).to(tl.float32)
+                dot += v * tl.load(act + j).to(tl.float32)[None]
             scale = tl.load(WeightScale + w_rows[:, None] * (K // 16) + k * G + groups)
-            act = Act + src[:, None, None] * K + (k * BK + 2 * byte)
-            a_lo = tl.load(act, valid[:, None, None], other=0.0).to(tl.float32)
-            a_hi = tl.load(act + 1, valid[:, None, None], other=0.0).to(tl.float32)
-            dot = tl.sum(lo[None] * a_lo[:, None] + hi[None] * a_hi[:, None], axis=3)
-            acc += dot * scale.to(tl.float32)[None]
-        out = tl.sum(acc, axis=2) * expert_scale
-        tl.store(
-            Out + rows[:, None].to(tl.int64) * N + cols[None, :],
-            out.to(tl.bfloat16),
-            valid[:, None],
-        )
+            acc += tl.sum(dot, axis=2) * scale.to(tl.float32)
+        out = tl.sum(acc, axis=1) * expert_scale
+        tl.store(Out + row * N + cols, out.to(tl.bfloat16))
 
 
-def _gemv(act, row_index, weight, weight_scale, expert_scale, tiles, plan, tokens):
+def _gemv(act, row_index, weight, weight_scale, expert_scale, tiles, plan):
     n, k = weight.shape[1], weight.shape[2] * 2
-    if tokens <= 4:
-        rows, bn, bk = 1, 16, 256 if k % 256 == 0 else 128
-    else:
-        rows, bn, bk = 2, 8, 128
+    bn = 8
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     _gemv_kernel[(plan.max_ctas, n // bn)](
         act,
         row_index,
         expert_scale,
-        weight,
+        weight.view(torch.int32),
         weight_scale,
         out,
         tiles,
@@ -139,11 +124,10 @@ def _gemv(act, row_index, weight, weight_scale, expert_scale, tiles, plan, token
         N=n,
         K=k,
         TILE=plan.tile,
-        ROWS=rows,
         BN=bn,
-        BK=bk,
+        BK=128,
         GATHER=row_index is not None,
-        num_warps=2,
+        num_warps=1,
     )
     return out
 
@@ -249,9 +233,7 @@ def gemm(
         )
     nvfp4 = weight.dtype == torch.uint8
     if nvfp4 and tokens <= GEMV_MAX_TOKENS:
-        return _gemv(
-            act, row_index, weight, weight_scale, expert_scale, tiles, plan, tokens
-        )
+        return _gemv(act, row_index, weight, weight_scale, expert_scale, tiles, plan)
     return bmm_a16(
         act,
         weight,
