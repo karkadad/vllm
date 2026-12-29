@@ -5,7 +5,7 @@
 Experts are sharded contiguously over the TP group (EP size = TP size); each
 rank returns the full all-reduced bf16 output. Checkpoint names under
 `model.llm.layers.N.mlp` map 1:1 to parameters, kept in the checkpoint's
-layout.
+layout (MXFP8 weights are transposed on XPU).
 """
 
 from typing import Literal
@@ -191,7 +191,8 @@ class Inkling2Experts(nn.Module):
         weight_dtype = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
         scale_dtype = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
         for name, (n, k) in (("w13", (2 * inter, hidden)), ("w2", (hidden, inter))):
-            self._register(f"{name}_weight", (n, k // pack), weight_dtype)
+            shape = (k, n) if self.xpu and not self.nvfp4 else (n, k // pack)
+            self._register(f"{name}_weight", shape, weight_dtype)
             self._register(f"{name}_weight_scale", (n, k // group), scale_dtype)
             if self.nvfp4:
                 self._register(f"{name}_weight_amax", (), torch.float32)
@@ -231,16 +232,21 @@ class Inkling2Experts(nn.Module):
     def _load_expert_shard(self, param: nn.Parameter, loaded: torch.Tensor) -> None:
         start = self.ep_rank * self.num_experts
         loaded = loaded[start : start + self.num_experts]
+        if self.xpu and loaded.dtype == torch.float8_e4m3fn and not self.nvfp4:
+            # The XPU grouped GEMM takes MXFP8 weights as [E, K, N].
+            loaded = loaded.to(param.device).transpose(1, 2)
         assert loaded.shape == param.shape and loaded.dtype == param.dtype, (
             f"{loaded.shape} {loaded.dtype} != {param.shape} {param.dtype}"
         )
         param.data.copy_(loaded)
 
     def _grouped(self, tokens: int) -> bool:
-        return self.xpu and tokens >= xpu_moe.XPU_GROUPED_MIN_TOKENS
+        return self.xpu and (not self.nvfp4 or tokens >= xpu_moe.XPU_GROUPED_MIN_TOKENS)
 
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
-        tile = xpu_moe.XPU_GROUPED_TILE if self._grouped(tokens) else None
+        tile = None
+        if self._grouped(tokens):
+            tile = xpu_moe.grouped_tile(tokens)
         return triton_bmm.expert_plan(tokens, self.topk, self.num_experts, tile)
 
     def process_weights_after_loading(self) -> None:
