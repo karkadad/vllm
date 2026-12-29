@@ -12,6 +12,7 @@ programs (split-KV) and merge the partial outputs in a second launch.
 
 import torch
 
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
 
@@ -452,6 +453,9 @@ def _launch(
     assert out.stride(2) == 1
     if num_tokens == 0:
         return out, lse
+    num_warps = 4 if block_m <= 64 else 8
+    if current_platform.is_xpu():
+        num_warps *= 4  # fitted on Max 1550
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -489,7 +493,7 @@ def _launch(
         BLOCK_Q=block_q,
         BLOCK_H=block_h,
         BLOCK_N=_BLOCK_N,
-        num_warps=4 if block_m <= 64 else 8,
+        num_warps=num_warps,
         num_stages=1,
     )
     return out, lse
