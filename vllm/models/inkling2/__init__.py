@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Inkling2: platform-specific implementations live under `nvidia/` and
-`amd/` (ROCm, also used on Intel XPU: its kernels are portable Triton);
-configs, processing, quantization metadata and the DSpark
-speculator are shared."""
+"""Inkling2: platform-specific implementations live under `nvidia/`,
+`amd/` (ROCm) and `xpu/` (Intel XPU); configs, processing, quantization
+metadata and the DSpark speculator are shared."""
 
 from importlib import import_module
 from typing import TYPE_CHECKING
@@ -70,8 +69,10 @@ def __getattr__(name: str):
     if name in _MODULES:
         from vllm.platforms import current_platform
 
-        if current_platform.is_rocm() or current_platform.is_xpu():
+        if current_platform.is_rocm():
             module = f"{__name__}.amd.{_MODULES[name]}"
+        elif current_platform.is_xpu():
+            module = f"{__name__}.xpu.{_MODULES[name]}"
         else:
             module = f"{__name__}.nvidia.{_MODULES[name]}"
         return getattr(import_module(module), name)
