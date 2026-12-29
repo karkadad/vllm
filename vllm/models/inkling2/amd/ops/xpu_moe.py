@@ -8,14 +8,20 @@
 - prefill: the layer's experts are decoded once to bf16 `[E, K, N]` for the
   CUTLASS grouped GEMM of `vllm_xpu_kernels`.
 
+Where `vllm_xpu_kernels` has an NVFP4 grouped GEMM, it replaces these for all
+but the smallest and largest batches (`packed_nvfp4`), and takes the packed
+weights and e4m3 block scales directly.
+
 MXFP8 experts, stored as `[E, K, N]`, run on the grouped GEMM at every size.
 It takes each expert's rows contiguous and in expert order, which is the
 tile-padded layout of `ops.moe.route`, so `rows_per_expert[e]` is expert
 `e`'s tile count times the tile (padding rows are ignored).
 
-NVFP4 block scales are taken as fp16 (exact for e4m3): PVC has no fp8
-conversion instructions.
+The other paths take NVFP4 block scales as fp16 (exact for e4m3): PVC has no
+fp8 conversion instructions.
 """
+
+from functools import cache
 
 import torch
 
@@ -26,12 +32,35 @@ from .triton_bmm import ExpertPlan
 
 GEMV_MAX_TOKENS = 32
 XPU_GROUPED_MIN_TOKENS = 512
+NVFP4_GROUPED_MIN_TOKENS = 6
+NVFP4_GROUPED_MAX_TOKENS = 4096
 _A16_CONFIG = dict(BM=16, BN=256, BK=128, num_warps=8, num_stages=1)
+
+
+@cache
+def has_nvfp4_grouped() -> bool:
+    import vllm_xpu_kernels._xpu_C  # noqa: F401
+
+    return hasattr(torch.ops._xpu_C, "cutlass_grouped_gemm_nvfp4")
+
+
+def packed_nvfp4(tokens: int) -> bool:
+    """Whether NVFP4 experts run on the grouped GEMM of packed weights. Above
+    its range, decoding each expert once to bf16 is faster."""
+    return (
+        NVFP4_GROUPED_MIN_TOKENS <= tokens <= NVFP4_GROUPED_MAX_TOKENS
+        and has_nvfp4_grouped()
+    )
+
+
+def use_grouped(nvfp4: bool, tokens: int) -> bool:
+    return not nvfp4 or tokens >= XPU_GROUPED_MIN_TOKENS or packed_nvfp4(tokens)
 
 
 def grouped_tile(tokens: int) -> int:
     """Tile of the grouped GEMM, which also computes the padding rows."""
-    return 16 if tokens < XPU_GROUPED_MIN_TOKENS else 64
+    small = 1024 if has_nvfp4_grouped() else XPU_GROUPED_MIN_TOKENS - 1
+    return 16 if tokens <= small else 64
 
 
 _scratch: dict[torch.device, torch.Tensor] = {}
@@ -223,8 +252,7 @@ def gemm(
     grouped_rows: torch.Tensor | None,
 ) -> torch.Tensor:
     """`nvfp4_bmm.bmm_a16` on XPU. `grouped_rows` (`rows_per_expert`) is for
-    MXFP8 weights `[E, K, N]`, and NVFP4 batches of at least
-    `XPU_GROUPED_MIN_TOKENS` tokens."""
+    the batches of `use_grouped`; MXFP8 weights are `[E, K, N]`."""
     if grouped_rows is not None:
         return _grouped_gemm(
             act, row_index, weight, weight_scale, expert_scale, grouped_rows, plan
@@ -259,15 +287,23 @@ def _grouped_gemm(
     import vllm_xpu_kernels._xpu_C  # noqa: F401
 
     scale: torch.Tensor | None = weight_scale
-    if expert_scale is not None:
+    packed = expert_scale is not None and weight_scale.dtype == torch.float8_e4m3fn
+    if expert_scale is not None and not packed:
         weight = dequant_experts(weight, weight_scale, expert_scale, rows)
         scale = None
-    num_experts, k, n = weight.shape
     if row_index is not None:
         # Padding rows of the layout hold stale indices: clamp them in range.
         a = act.index_select(0, row_index.clamp(0, act.shape[0] - 1))
     else:
         a = act[: plan.rows]
+    if packed:
+        num_experts, n, k = weight.shape[0], weight.shape[1], weight.shape[2] * 2
+        out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
+        torch.ops._xpu_C.cutlass_grouped_gemm_nvfp4(
+            a, weight, weight_scale, expert_scale, out, rows, n, k, num_experts
+        )
+        return out
+    num_experts, k, n = weight.shape
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     torch.ops._xpu_C.cutlass_grouped_gemm_interface(
         ptr_A=a,

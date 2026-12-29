@@ -241,7 +241,7 @@ class Inkling2Experts(nn.Module):
         param.data.copy_(loaded)
 
     def _grouped(self, tokens: int) -> bool:
-        return self.xpu and (not self.nvfp4 or tokens >= xpu_moe.XPU_GROUPED_MIN_TOKENS)
+        return self.xpu and xpu_moe.use_grouped(self.nvfp4, tokens)
 
     def plan(self, tokens: int) -> triton_bmm.ExpertPlan:
         tile = None
@@ -270,10 +270,11 @@ class Inkling2Experts(nn.Module):
         self, quantized, name: str, tiles, plan, tokens: int, grouped_rows=None
     ) -> torch.Tensor:
         if self.xpu:
+            fp16_scale = self.nvfp4 and not xpu_moe.packed_nvfp4(tokens)
             return xpu_moe.gemm(
                 *quantized,
                 getattr(self, f"{name}_weight"),
-                getattr(self, f"{name}_{'xpu' if self.nvfp4 else 'weight'}_scale"),
+                getattr(self, f"{name}_{'xpu' if fp16_scale else 'weight'}_scale"),
                 getattr(self, f"{name}_expert_scale", None),
                 tiles,
                 plan,
