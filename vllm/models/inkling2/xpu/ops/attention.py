@@ -10,6 +10,8 @@ to its last query. Decode and verify batches split those keys over several
 programs (split-KV) and merge the partial outputs in a second launch.
 """
 
+from functools import cache
+
 import torch
 
 from vllm.triton_utils import tl, tldevice, triton
@@ -304,6 +306,71 @@ def plan_decode_attention(
     return max(1, min(max_splits, _SPLIT_PROGRAMS_PER_CU * num_cus // work))
 
 
+@cache
+def has_sycl_decode() -> bool:
+    """Whether the paged decode of vllm-xpu-kernels takes relative logits."""
+    import vllm_xpu_kernels._vllm_fa2_C  # noqa: F401
+
+    schema = torch.ops._vllm_fa2_C.varlen_fwd.default._schema
+    return any(arg.name == "attn_bias" for arg in schema.arguments)
+
+
+def _sycl_decode_attention(
+    q: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    rel_logits: torch.Tensor,
+    gate: torch.Tensor,
+    sinks: torch.Tensor,
+    out: torch.Tensor,
+    block_table: torch.Tensor,
+    cache_seqlens: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    softmax_scale: float,
+    window: int,
+) -> None:
+    """`rel_decode_attention` of one query token per request."""
+    num_reqs = cache_seqlens.shape[0]
+    # Fitted on Max 1550 (1 to 112 requests, 1.1K and 3K keys).
+    num_splits = 8 if num_reqs <= 8 else 4 if num_reqs <= 64 else 1
+    o = torch.empty_like(q)
+    _, lse = torch.ops._vllm_fa2_C.varlen_fwd(
+        q,
+        key_cache,
+        value_cache,
+        o,
+        cu_seqlens_q,
+        cu_seqlens_q,  # unused with a page table
+        cache_seqlens,
+        None,
+        block_table,
+        None,
+        1,
+        block_table.shape[1] * key_cache.shape[1],
+        0.0,
+        None,
+        None,
+        None,
+        softmax_scale,
+        None,
+        False,
+        False,
+        window,
+        -1,
+        0.0,
+        True,
+        None,
+        num_splits,
+        False,
+        None,
+        None,
+        None,
+        attn_bias=rel_logits,
+        attn_bias_align=128,
+    )
+    gate_sink(o, gate, lse.t(), sinks, out, cu_seqlens_q=cu_seqlens_q)
+
+
 def rel_decode_attention(
     q: torch.Tensor,
     key_cache: torch.Tensor,
@@ -336,6 +403,22 @@ def rel_decode_attention(
     assert out.shape == gate.shape and out.is_contiguous()
     _check_sheared_bias(rel_logits, q)
     extent = rel_logits.shape[2] - 256
+    if max_query_len == 1 and key_cache.shape[1] % 64 == 0 and has_sycl_decode():
+        _sycl_decode_attention(
+            q,
+            key_cache,
+            value_cache,
+            rel_logits,
+            gate,
+            sinks,
+            out,
+            block_table,
+            cache_seqlens,
+            cu_seqlens_q,
+            softmax_scale,
+            extent - 1 if is_local else -1,
+        )
+        return
     o_part, lse_part = _launch(
         q,
         key_cache,
