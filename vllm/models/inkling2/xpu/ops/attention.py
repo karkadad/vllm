@@ -116,8 +116,8 @@ def _rel_attention_kernel(
         key0 = tl.cdiv(past + tile_end, 128) * 128 - E_PAD
         bias_rows = Bias + token * stride_bt + head * stride_bh - key0
     # No query of the tile sees a key before `lo`, its first query's window.
-    # Those keys are not loaded: their pages may have been freed and reused
-    # (or be the null block), and a zero weight times a NaN value is NaN.
+    # Their pages may have been freed and reused (or be the null block), and
+    # a zero weight times a NaN value is NaN.
     lo = 0
     if WINDOW >= 0:
         lo = tl.maximum(first_pos - WINDOW, 0)
@@ -128,18 +128,20 @@ def _rel_attention_kernel(
     n_first = lo // BLOCK_N + split
     num_iters = tl.maximum(tl.cdiv(tl.cdiv(hi, BLOCK_N) - n_first, step), 0)
     for i in range(num_iters):
-        keys = (n_first + i * step) * BLOCK_N + tl.arange(0, BLOCK_N)
+        first_key = (n_first + i * step) * BLOCK_N
+        keys = first_key + tl.arange(0, BLOCK_N)
         key_valid = (keys >= lo) & (keys < hi)
-        page = tl.load(table + keys // PAGE, key_valid, other=0).to(tl.int64)
-        slot = keys % PAGE
+        # The key block lies in one page and has a key in `[lo, hi)`, so the
+        # page is live and is loaded whole. The scores of its other keys are
+        # replaced below; their values may be NaN and are zeroed.
+        page = tl.load(table + first_key // PAGE).to(tl.int64)
+        slot = first_key % PAGE + tl.arange(0, BLOCK_N)
         k = tl.load(
             K
-            + page[:, None] * stride_kb
+            + page * stride_kb
             + slot[:, None] * stride_kp
             + kv_head * stride_kh
-            + d[None, :],
-            key_valid[:, None],
-            other=0.0,
+            + d[None, :]
         )
         s = tl.dot(q, tl.trans(k)) * scale_log2
         dist = pos[:, None] - keys[None, :]
@@ -161,13 +163,12 @@ def _rel_attention_kernel(
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
             V
-            + page[:, None] * stride_vb
+            + page * stride_vb
             + slot[:, None] * stride_vp
             + kv_head * stride_vh
-            + d[None, :],
-            key_valid[:, None],
-            other=0.0,
+            + d[None, :]
         )
+        v = tl.where(key_valid[:, None], v, 0.0).to(V.dtype.element_ty)
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
 
@@ -433,6 +434,7 @@ def _launch(
     page, num_kv_heads = key_cache.shape[1:3]
     group = num_heads // num_kv_heads
     assert q.stride(2) == key_cache.stride(3) == value_cache.stride(3) == 1
+    assert page % _BLOCK_N == 0
     block_h = triton.next_power_of_2(group)
     # Rows (tokens x heads) per program: at least one 16-row MFMA tile.
     block_m = min(128, max(16, triton.next_power_of_2(max_seqlen_q * block_h)))
